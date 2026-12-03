@@ -5,7 +5,7 @@ import { learn, deepen, loadDoc, facts, forget, device, lockName, reread, CONTEN
 import { ask } from './qa.js';
 import { md } from './md.js';
 import { Viewer } from './viewer.js';
-import { DeckView } from './deckview.js';
+import { DeckView } from './deckview.js?v=5';
 import { AI } from './ai.js';
 import { chartSVG } from './charts.js';
 import { themeById } from './themes.js';
@@ -471,8 +471,8 @@ const refresh = debounce(async () => {
   if (S.cur) { const m = S.docs.find(d => d.id === S.cur.id); if (!m) go(null); else if (m.status !== S.cur.status || m.digest !== S.cur.digest && !S.busy) { S.cur = m; } }
   else renderHome();
 }, 300);
-DB.on(msg => { if (msg.s === 'docs') refresh(); });
-addEventListener('amatu:change', e => { if ((e.detail?.keys || []).some(k => /amatu-paparan/.test(k))) { forget(S.cur?.id); refresh(); } });
+DB.on(msg => { if (msg.s === 'docs') refresh(); if (msg.s === 'decks' && S.tab === 'paparan') deck?.remote(); });
+addEventListener('amatu:change', e => { if ((e.detail?.keys || []).some(k => /amatu-paparan/.test(k))) { forget(S.cur?.id); refresh(); if (S.tab === 'paparan') deck?.remote(); } });
 mq.addEventListener('change', () => { nav(); if (S.cur) showTab(S.tab); });
 
 // ---------- start ----------

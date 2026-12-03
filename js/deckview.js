@@ -9,6 +9,58 @@ import { AI } from './ai.js';
 import { h, icon, toast, confirmBox, fmtDateTime, debounce } from './util.js';
 
 const PREF = 'paparan.deck';
+/* ---- merge with copies from other devices (template, inlined per app) ----
+   Every stored copy carries _w (its write id) and _p (the copy it was built on). A copy that arrives from another
+   device is merged three-way against the copy IT was built on (kept in a small ring here), so edits made on two
+   devices at the same moment are all kept; with no known common copy the merge is a union (nothing is dropped). */
+function lineage(max) {
+  max = max || 8;
+  var ring = new Map(), own = new Set(), cur = null;
+  var strip = function (o) { if (!o || typeof o !== 'object' || Array.isArray(o)) return o; var c = Object.assign({}, o); delete c._w; delete c._p; return c; };
+  var hash = function (s) { var a = 0x811c9dc5, b = 0x9747b28c; for (var i = 0; i < s.length; i++) { var c = s.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 2246822507); } return (a >>> 0).toString(36) + (b >>> 0).toString(36); };
+  var wid = function () { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); };
+  var L = {
+    strip: strip,
+    get cur() { return cur; },
+    know: function (o) { if (!o || !o._w) return; ring.delete(o._w); ring.set(o._w, JSON.stringify(strip(o))); while (ring.size > max) ring.delete(ring.keys().next().value); },
+    at: function (id) { var s = id && ring.get(id); return s ? JSON.parse(s) : null; },
+    // this tab's state now equals o (loaded or adopted); copies without an id get a local one
+    // (an older copy without an id gets one from its content, the same on every device)
+    adopt: function (o) { if (!o) return; if (!o._w) { var j = JSON.stringify(strip(o)); ring.set(cur = 'h' + hash(j), j); return; } L.know(o); cur = o._w; },
+    // just before writing: o gets a new id built on the current one
+    stamp: function (o) { o._p = cur; o._w = wid(); L.know(o); own.add(cur = o._w); if (own.size > 50) own.delete(own.values().next().value); return o; },
+    // nothing changed since the copy this state was read from / written as
+    same: function (m) { var p = cur && ring.get(cur); return p != null && JSON.stringify(strip(m)) === p; },
+    // what to do with an incoming copy t, given this tab's state m: null = nothing new, 'adopt', or { base } to merge
+    plan: function (m, t) {
+      if (!t || (t._w && t._w === cur)) return null;
+      if (t._w && ring.has(t._w)) return null;          // a copy already known here (written or merged before)
+      var parent = cur && ring.get(cur), unchanged = parent != null && JSON.stringify(strip(m)) === parent;
+      if (t._p != null && t._p === cur) return unchanged ? 'adopt' : { base: parent ? JSON.parse(parent) : null };
+      var base = t._p != null ? L.at(t._p) : (own.has(cur) ? null : (parent ? JSON.parse(parent) : null));   // (_p null: an older app version wrote it)
+      if (base) return { base: base };
+      // origin unknown: take it only when this tab holds nothing of its own that it might lack, else union
+      return unchanged && !own.has(cur) ? 'adopt' : { base: null };
+    },
+  };
+  return L;
+}
+const J = v => JSON.stringify(v);
+const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+// three-way merge: per key for objects, per index for lists of equal length; anything changed on both sides keeps mine
+function merge3(b, m, t) {
+  const sm = J(m), st = J(t), sb = J(b);
+  if (sm === st) return m;
+  if (sb === sm) return t;
+  if (sb === st) return m;
+  if (isObj(m) && isObj(t)) {
+    const o = {}, bb = isObj(b) ? b : {};
+    for (const k of new Set([...Object.keys(m), ...Object.keys(t)])) { const v = merge3(bb[k], m[k], t[k]); if (v !== undefined) o[k] = v; }
+    return o;
+  }
+  if (Array.isArray(m) && Array.isArray(t) && m.length === t.length && (!Array.isArray(b) || b.length === m.length)) return m.map((x, i) => merge3(Array.isArray(b) ? b[i] : undefined, x, t[i]));
+  return m;
+}
 const pref = () => { try { return JSON.parse(localStorage.getItem(PREF)) || {}; } catch { return {}; } };
 const savePref = p => { try { localStorage.setItem(PREF, JSON.stringify({ ...pref(), ...p })); } catch { } };
 
@@ -85,6 +137,7 @@ export class DeckView {
 
   // ---------- deck viewer ----------
   async show(deck) {
+    if (this.deck?.id !== deck.id || !this.lin) { this.lin = lineage(); this.lin.adopt(deck); this.dirty = false; }
     this.deck = deck;
     this.th = themeById(deck.theme);
     await loadFonts(this.th);
@@ -166,7 +219,51 @@ export class DeckView {
     this.cur.style.top = ((hh - H * k) / 2) + 'px';
     this.cur.style.position = 'absolute';
   }
-  save = debounce(() => DB.put('decks', this.deck), 400);
+  // Every stored deck carries _w/_p (see lineage). Before writing, a copy that another device (or tab) stored in the
+  // meantime is merged in against the copy it was built on, so a delayed save never overwrites their edits.
+  save = (() => { const run = debounce(() => this.flush(), 400); return () => { this.dirty = true; run(); }; })();
+  async flush() {
+    if (!this.dirty || !this.deck) return;
+    const d = this.deck;
+    const fresh = await DB.get('decks', d.id);
+    if (this.deck !== d) return;
+    if (!fresh) { this.dirty = false; return; }       // deleted on another device: don't bring it back
+    const plan = this.lin.plan(d, fresh);
+    if (plan && plan !== 'adopt') { this.adopt(merge3(plan.base, this.lin.strip(d), this.lin.strip(fresh)), fresh); }
+    else if (plan === 'adopt') this.lin.adopt(fresh);
+    this.dirty = false;
+    if (this.lin.same(this.deck)) return;
+    this.lin.stamp(this.deck);
+    await DB.put('decks', this.deck);
+  }
+  editing() { return !!(this.stage?.querySelector('.edbox') || document.activeElement === this.notes || document.querySelector('.present') || document.querySelector('.menu')); }
+  // show deck (merged or another device's copy); fresh = the stored copy it came from
+  adopt(deck, fresh) {
+    const i = this.decks.findIndex(x => x.id === deck.id);
+    if (i >= 0) this.decks[i] = deck;
+    this.deck = deck;
+    this.lin.adopt(fresh);
+    if (!this.editing()) this.show(deck); else this.redraw = true;
+  }
+  // another device or tab changed the stored decks: re-read the open one (and the version list)
+  async remote() {
+    clearTimeout(this.rt);
+    if (!this.deck || !this.host.isConnected) return;
+    if (this.editing()) { this.rt = setTimeout(() => this.remote(), 1200); return; }
+    if (this.redraw) { this.redraw = false; this.show(this.deck); }
+    const d = this.deck;
+    const all = (await DB.all('decks')).filter(x => x.doc === this.meta.id).sort((a, b) => b.created - a.created);
+    if (this.deck !== d) return;
+    const fresh = all.find(x => x.id === d.id);
+    const listChanged = J(all.map(x => x.id)) !== J(this.decks.map(x => x.id));
+    if (!fresh) { this.decks = all; this.idx = 0; if (all.length) this.show(all[0]); else this.form(); return; }
+    this.decks = all.map(x => x.id === d.id ? d : x);
+    const plan = this.lin.plan(d, fresh);
+    if (!plan) { if (listChanged) this.show(d); return; }
+    if (plan === 'adopt') this.adopt(fresh, fresh);
+    else { this.adopt(merge3(plan.base, this.lin.strip(d), this.lin.strip(fresh)), fresh); this.save(); }
+    toast('Paparan diperbarui dari perangkat lain');
+  }
   refresh(i) {
     this.slides[i] = composeSlide(this.deck.spec.slides[i], i, this.slides.length, this.deck.spec, this.th);
     if (i === this.idx) this.go(i);
@@ -230,7 +327,7 @@ export class DeckView {
     if (this.decks.length) this.show(this.decks[0]); else this.form();
   }
   themeMenu(btn) {
-    const m = menu(btn, THEMES.map(t => ({ label: t.name, sw: t, on: t.id === this.deck.theme, run: async () => { this.deck.theme = t.id; this.deck.opts.theme = t.id; savePref({ theme: t.id }); await DB.put('decks', this.deck); this.show(this.deck); } })));
+    const m = menu(btn, THEMES.map(t => ({ label: t.name, sw: t, on: t.id === this.deck.theme, run: async () => { this.deck.theme = t.id; this.deck.opts.theme = t.id; savePref({ theme: t.id }); this.save(); this.show(this.deck); } })));
     return m;
   }
   exportMenu(btn) {
